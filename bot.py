@@ -20,25 +20,333 @@ import atexit
 import requests
 import random
 import hashlib
-# --- Flask Keep Alive ---
-from flask import Flask
+# --- Flask Dashboard & Keep Alive ---
+from flask import Flask, jsonify, Response
 from threading import Thread
-app = Flask('')
+
+app = Flask(__name__)
+
+_status_lock = threading.Lock()
+_bot_status = "Starting"
+_web_server_status = "Starting"
+
+def set_bot_status(new_status):
+    """Safely update Telegram bot runtime state."""
+    global _bot_status
+    with _status_lock:
+        _bot_status = new_status
+
+def get_bot_status():
+    """Safely read Telegram bot runtime state."""
+    with _status_lock:
+        return _bot_status
+
+def _get_safe_uptime():
+    """Return uptime string safely even during early startup."""
+    start_dt = globals().get("bot_start_time")
+    if not isinstance(start_dt, datetime):
+        return "0d 0h 0m 0s"
+    delta = datetime.now() - start_dt
+    days = delta.days
+    hours, remainder = divmod(delta.seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{days}d {hours}h {minutes}m {seconds}s"
+
+def _get_uptime_seconds():
+    """Return total uptime in seconds."""
+    start_dt = globals().get("bot_start_time")
+    if not isinstance(start_dt, datetime):
+        return 0
+    return max(0, int((datetime.now() - start_dt).total_seconds()))
+
+def _get_active_hosted_bots_count():
+    """Count currently active child scripts without exposing user/script details."""
+    scripts = globals().get("bot_scripts")
+    checker = globals().get("is_bot_running_check")
+    if not isinstance(scripts, dict) or not callable(checker):
+        return 0
+    count = 0
+    for key in list(scripts.keys()):
+        try:
+            if checker(key):
+                count += 1
+        except Exception:
+            pass
+    return count
+
+def _build_status_payload():
+    """Build non-sensitive status dictionary for API and dashboard."""
+    with _status_lock:
+        current_bot_status = _bot_status
+        current_web_status = _web_server_status
+    return {
+        "bot_status": current_bot_status,
+        "web_server_status": current_web_status,
+        "uptime": _get_safe_uptime(),
+        "uptime_seconds": _get_uptime_seconds(),
+        "active_hosted_bots": _get_active_hosted_bots_count(),
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    }
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bot Service Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --green: #22c55e;
+      --green-bg: rgba(34, 197, 94, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.14);
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.14);
+      --accent: #38bdf8;
+      --accent-hover: #0284c7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+    }
+    .container {
+      width: 100%;
+      max-width: 640px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 20px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    .title {
+      margin: 0;
+      font-size: 1.35rem;
+      font-weight: 700;
+    }
+    .subtitle {
+      margin: 4px 0 0;
+      font-size: 0.875rem;
+      color: var(--muted);
+    }
+    .btn {
+      background: var(--accent);
+      color: #082f49;
+      border: none;
+      border-radius: 10px;
+      padding: 10px 16px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, transform 0.1s ease;
+    }
+    .btn:hover { background: var(--accent-hover); color: #ffffff; }
+    .btn:active { transform: scale(0.98); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    @media (max-width: 520px) {
+      body { padding: 14px; }
+      .container { padding: 18px; }
+      .grid { grid-template-columns: 1fr; }
+    }
+    .metric {
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .label {
+      font-size: 0.8rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin-bottom: 8px;
+    }
+    .value {
+      font-size: 1.15rem;
+      font-weight: 700;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 0.9rem;
+      font-weight: 700;
+    }
+    .badge.running, .badge.online, .badge.healthy {
+      color: var(--green);
+      background: var(--green-bg);
+    }
+    .badge.starting {
+      color: var(--amber);
+      background: var(--amber-bg);
+    }
+    .badge.stopped {
+      color: var(--red);
+      background: var(--red-bg);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .footer {
+      margin-top: 18px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <div class="header">
+      <div>
+        <h1 class="title">Telegram Bot Dashboard</h1>
+        <p class="subtitle">Live service health &amp; runtime overview</p>
+      </div>
+      <button id="refreshBtn" class="btn" type="button" onclick="fetchStatus(true)">Refresh Status</button>
+    </div>
+
+    <section class="grid" aria-label="Service status">
+      <div class="metric">
+        <div class="label">Telegram Bot Status</div>
+        <div id="botBadge" class="badge starting"><span class="dot"></span><span id="botStatusText">Starting</span></div>
+      </div>
+
+      <div class="metric">
+        <div class="label">Web Server Status</div>
+        <div id="webBadge" class="badge online"><span class="dot"></span><span id="webStatusText">Running</span></div>
+      </div>
+
+      <div class="metric">
+        <div class="label">Uptime</div>
+        <div id="uptimeText" class="value">0d 0h 0m 0s</div>
+      </div>
+
+      <div class="metric">
+        <div class="label">Hosted Scripts Active</div>
+        <div id="hostedBotsText" class="value">0</div>
+      </div>
+    </section>
+
+    <div class="footer">
+      <span id="lastUpdated">Last updated: --</span>
+      <span>Auto-refresh every 20s</span>
+    </div>
+  </main>
+
+  <script>
+    function applyBadgeStyle(el, state) {
+      el.className = "badge";
+      const normalized = (state || "").toLowerCase();
+      if (normalized === "running" || normalized === "online" || normalized === "healthy") {
+        el.classList.add("running");
+      } else if (normalized === "starting") {
+        el.classList.add("starting");
+      } else {
+        el.classList.add("stopped");
+      }
+    }
+
+    async function fetchStatus(manual = false) {
+      const btn = document.getElementById("refreshBtn");
+      if (manual) btn.textContent = "Refreshing...";
+      try {
+        const res = await fetch("/api/status", { cache: "no-store" });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+
+        const botStatus = data.bot_status || "Unknown";
+        const webStatus = data.web_server_status || "Online";
+
+        document.getElementById("botStatusText").textContent = botStatus;
+        applyBadgeStyle(document.getElementById("botBadge"), botStatus);
+
+        document.getElementById("webStatusText").textContent = webStatus;
+        applyBadgeStyle(document.getElementById("webBadge"), webStatus);
+
+        document.getElementById("uptimeText").textContent = data.uptime || "0d 0h 0m 0s";
+        document.getElementById("hostedBotsText").textContent =
+          typeof data.active_hosted_bots === "number" ? data.active_hosted_bots : 0;
+        document.getElementById("lastUpdated").textContent =
+          "Last updated: " + (data.timestamp || new Date().toLocaleTimeString());
+      } catch (err) {
+        document.getElementById("lastUpdated").textContent = "Last refresh failed (retrying automatically)";
+      } finally {
+        if (manual) btn.textContent = "Refresh Status";
+      }
+    }
+
+    fetchStatus(false);
+    setInterval(() => fetchStatus(false), 20000);
+  </script>
+</body>
+</html>
+"""
+
 @app.route('/')
 def home():
-    return "🤖 ROLAX CODEX 🦁 is Running!"
+    return Response(DASHBOARD_HTML, mimetype="text/html")
+
 @app.route('/health')
 def health():
-    return {"status": "healthy", "uptime": get_uptime()}
+    payload = _build_status_payload()
+    return jsonify({
+        "status": "healthy",
+        "bot_status": payload["bot_status"],
+        "web_server_status": payload["web_server_status"],
+        "uptime": payload["uptime"]
+    }), 200
+
+@app.route('/api/status')
+def api_status():
+    return jsonify(_build_status_payload()), 200
+
 def run_flask():
+    global _web_server_status
     port = int(os.environ.get("PORT", 8080))
-    app.run(host='0.0.0.0', port=port)
+    with _status_lock:
+        _web_server_status = "Online"
+    app.run(host='0.0.0.0', port=port, use_reloader=False)
+
 def keep_alive():
     t = Thread(target=run_flask)
     t.daemon = True
     t.start()
     print("✅ Flask Keep-Alive server started.")
-# --- End Flask Keep Alive ---
+# --- End Flask Dashboard & Keep Alive ---
 # --- Configuration ---
 TOKEN = '8976120484:AAH-oqt3uI4ZUOdPAYXXSvD_V25xl_hp4jY'
 OWNER_ID = 8843781551
@@ -540,4 +848,344 @@ def attempt_install_pip(module_name, message):
             try:
                 bot.edit_message_text(
                     f"❌ <b>Installation Failed</b>\n<code>{error_msg}</code>",
-                    message.chat.id, msg.message_id, parse_mode='H
+                    message.chat.id, msg.message_id, parse_mode='HTML'
+                )
+            except:
+                pass
+            return False
+    except subprocess.TimeoutExpired:
+        bot.send_message(message.chat.id, f"⏱️ Installation timed out for {package_name}")
+        return False
+    except Exception as e:
+        logger.error(f"Install error: {e}")
+        return False
+
+def attempt_install_npm(module_name, user_folder, message):
+    """Attempt to install an npm package with animation"""
+    try:
+        msg = send_spinner_animation(message.chat.id, f"Installing npm: {module_name}...", duration=2)
+        command = ['npm', 'install', module_name]
+        result = subprocess.run(command, capture_output=True, text=True, check=False,
+                                cwd=user_folder, encoding='utf-8', errors='ignore', timeout=120)
+        if result.returncode == 0:
+            try:
+                bot.edit_message_text(
+                    f"✅ <b>NPM Package Installed!</b>\n📦 <code>{module_name}</code>",
+                    message.chat.id, msg.message_id, parse_mode='HTML'
+                )
+            except:
+                pass
+            return True
+        else:
+            return False
+    except FileNotFoundError:
+        bot.send_message(message.chat.id, "❌ NPM not found! Install Node.js first.")
+        return False
+    except Exception as e:
+        logger.error(f"NPM install error: {e}")
+        return False
+
+# --- Script Running Functions ---
+def run_script(script_path, script_owner_id, user_folder, file_name, message_obj, attempt=1):
+    """Run Python script with animation"""
+    max_attempts = 3
+    if attempt > max_attempts:
+        bot.send_message(message_obj.chat.id, f"❌ Failed to run '{file_name}' after {max_attempts} attempts.")
+        return
+    script_key = f"{script_owner_id}_{file_name}"
+    logger.info(f"Running script: {script_path} (Attempt {attempt})")
+    try:
+        if not os.path.exists(script_path):
+            bot.send_message(message_obj.chat.id, f"❌ Script '{file_name}' not found!")
+            return
+        check_result = subprocess.run(
+            [sys.executable, '-c', f'import ast; ast.parse(open("{script_path}").read())'],
+            capture_output=True, text=True, timeout=10
+        )
+        if check_result.returncode != 0:
+            bot.send_message(message_obj.chat.id,
+                             f"⚠️ <b>Syntax Error in Script</b>\n<code>{check_result.stderr[:500]}</code>",
+                             parse_mode='HTML')
+            return
+        terminal_msg = f"""
+╔══════════════════════════════════════╗
+║      🚀 <b>𝐄𝐗𝐔 𝐂𝐎𝐃𝐄𝐑: STARTING SCRIPT</b> 🚀 ║
+╠══════════════════════════════════════╣
+║ 📄 File: <code>{file_name[:25]}</code>
+║ 👤 User: {script_owner_id}
+║ 🔄 Attempt: {attempt}/{max_attempts}
+╚══════════════════════════════════════╝
+"""
+        msg = send_animated_message(message_obj.chat.id, terminal_msg, "run", duration=2)
+        log_file_path = os.path.join(LOGS_DIR, f"{script_key}.log")
+        log_file = open(log_file_path, 'w', encoding='utf-8', errors='ignore')
+        process = subprocess.Popen(
+            [sys.executable, script_path],
+            cwd=user_folder,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='ignore'
+        )
+        bot_scripts[script_key] = {
+            'process': process,
+            'file_name': file_name,
+            'user_id': script_owner_id,
+            'start_time': datetime.now(),
+            'log_file': log_file,
+            'log_path': log_file_path,
+            'script_key': script_key,
+            'script_path': script_path
+        }
+        time.sleep(2)
+        if process.poll() is None:
+            success_msg = f"""
+╔══════════════════════════════════════╗
+║     ✅ <b>𝐄𝐗𝐔 𝐂𝐎𝐃𝐄𝐑: SCRIPT RUNNING</b> ✅   ║
+╠══════════════════════════════════════╣
+║ 📄 <b>File:</b> <code>{file_name[:25]}</code>
+║ 🆔 <b>PID:</b> {process.pid}
+║ ⏱️ <b>Started:</b> {datetime.now().strftime('%H:%M:%S')}
+╚══════════════════════════════════════╝
+"""
+            try:
+                bot.edit_message_text(success_msg, message_obj.chat.id, msg.message_id, parse_mode='HTML')
+            except:
+                bot.send_message(message_obj.chat.id, success_msg, parse_mode='HTML')
+            log_action(script_owner_id, "SCRIPT_START", f"Started {file_name} (PID: {process.pid})")
+        else:
+            log_file.close()
+            with open(log_file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                error_output = f.read()[-1000:]
+            match = re.search(r"ModuleNotFoundError: No module named '(.+?)'", error_output)
+            if match:
+                module_name = match.group(1).strip()
+                if attempt_install_pip(module_name, message_obj):
+                    time.sleep(1)
+                    run_script(script_path, script_owner_id, user_folder, file_name, message_obj, attempt + 1)
+                    return
+            error_msg = f"""
+╔══════════════════════════════════════╗
+║     ❌ <b>𝐄𝐗𝐔 𝐂𝐎𝐃𝐄𝐑: SCRIPT FAILED</b> ❌     ║
+╠══════════════════════════════════════╣
+║ 📄 <b>File:</b> <code>{file_name[:25]}</code>
+║ ❗ <b>Exit Code:</b> {process.returncode}
+╠══════════════════════════════════════╣
+<code>{error_output[:400]}</code>
+╚══════════════════════════════════════╝
+"""
+            try:
+                bot.edit_message_text(error_msg, message_obj.chat.id, msg.message_id, parse_mode='HTML')
+            except:
+                bot.send_message(message_obj.chat.id, error_msg, parse_mode='HTML')
+            cleanup_script(script_key)
+    except Exception as e:
+        logger.error(f"Error running script: {e}", exc_info=True)
+        bot.send_message(message_obj.chat.id, f"❌ Error: {str(e)[:200]}")
+
+def run_js_script(script_path, script_owner_id, user_folder, file_name, message_obj, attempt=1):
+    """Run JavaScript/Node.js script with animation"""
+    max_attempts = 3
+    if attempt > max_attempts:
+        bot.send_message(message_obj.chat.id, f"❌ Failed to run '{file_name}' after {max_attempts} attempts.")
+        return
+    script_key = f"{script_owner_id}_{file_name}"
+    logger.info(f"Running JS script: {script_path} (Attempt {attempt})")
+    try:
+        if not os.path.exists(script_path):
+            bot.send_message(message_obj.chat.id, f"❌ Script '{file_name}' not found!")
+            return
+        terminal_msg = f"""
+╔══════════════════════════════════════╗
+║      🟢 <b>𝐄𝐗𝐔 𝐂𝐎𝐃𝐄𝐑: STARTING NODE.JS</b> 🟢║
+╠══════════════════════════════════════╣
+║ 📄 File: <code>{file_name[:25]}</code>
+║ 👤 User: {script_owner_id}
+║ 🔄 Attempt: {attempt}/{max_attempts}
+╚══════════════════════════════════════╝
+"""
+        msg = send_animated_message(message_obj.chat.id, terminal_msg, "run", duration=2)
+        log_file_path = os.path.join(LOGS_DIR, f"{script_key}.log")
+        log_file = open(log_file_path, 'w', encoding='utf-8', errors='ignore')
+        process = subprocess.Popen(
+            ['node', script_path],
+            cwd=user_folder,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='ignore'
+        )
+        bot_scripts[script_key] = {
+            'process': process,
+            'file_name': file_name,
+            'user_id': script_owner_id,
+            'start_time': datetime.now(),
+            'log_file': log_file,
+            'log_path': log_file_path,
+            'script_key': script_key,
+            'script_path': script_path,
+            'type': 'js'
+        }
+        time.sleep(2)
+        if process.poll() is None:
+            success_msg = f"""
+╔══════════════════════════════════════╗
+║     ✅ <b>𝐄𝐗𝐔 𝐂𝐎𝐃𝐄𝐑: NODE.JS RUNNING</b> ✅  ║
+╠══════════════════════════════════════╣
+║ 📄 <b>File:</b> <code>{file_name[:25]}</code>
+║ 🆔 <b>PID:</b> {process.pid}
+║ ⏱️ <b>Started:</b> {datetime.now().strftime('%H:%M:%S')}
+╚══════════════════════════════════════╝
+"""
+            try:
+                bot.edit_message_text(success_msg, message_obj.chat.id, msg.message_id, parse_mode='HTML')
+            except:
+                bot.send_message(message_obj.chat.id, success_msg, parse_mode='HTML')
+        else:
+            log_file.close()
+            with open(log_file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                error_output = f.read()[-1000:]
+            match = re.search(r"Cannot find module '(.+?)'", error_output)
+            if match:
+                module_name = match.group(1).strip()
+                if attempt_install_npm(module_name, user_folder, message_obj):
+                    time.sleep(1)
+                    run_js_script(script_path, script_owner_id, user_folder, file_name, message_obj, attempt + 1)
+                    return
+            error_msg = f"""
+╔══════════════════════════════════════╗
+║     ❌ <b>𝐄𝐗𝐔 𝐂𝐎𝐃𝐄𝐑: NODE.JS FAILED</b> ❌    ║
+╠══════════════════════════════════════╣
+║ 📄 <b>File:</b> <code>{file_name[:25]}</code>
+║ ❗ <b>Exit Code:</b> {process.returncode}
+╠══════════════════════════════════════╣
+<code>{error_output[:400]}</code>
+╚══════════════════════════════════════╝
+"""
+            try:
+                bot.edit_message_text(error_msg, message_obj.chat.id, msg.message_id, parse_mode='HTML')
+            except:
+                bot.send_message(message_obj.chat.id, error_msg, parse_mode='HTML')
+            cleanup_script(script_key)
+    except FileNotFoundError:
+        bot.send_message(message_obj.chat.id, "❌ Node.js not found! Install Node.js first.")
+    except Exception as e:
+        logger.error(f"Error running JS script: {e}", exc_info=True)
+        bot.send_message(message_obj.chat.id, f"❌ Error: {str(e)[:200]}")
+
+# --- Keyboard Layouts ---
+def get_main_keyboard(user_id):
+    """Get main keyboard based on user type"""
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    if user_id == OWNER_ID or user_id in admin_ids:
+        markup.row("📢 Updates Channel", "📤 Upload File")
+        markup.row("📂 Check Files", "🟢 Running Bots")
+        markup.row("⚡ Bot Speed", "📊 Statistics")
+        markup.row("💳 Subscriptions", "📢 Broadcast")
+        markup.row("🔒 Lock Bot", "👑 Admin Panel")
+        markup.row("📞 Contact Owner")
+    else:
+        markup.row("📢 Updates Channel", "📤 Upload File")
+        markup.row("📂 Check Files", "🟢 My Running Bots")
+        markup.row("⚡ Bot Speed", "📊 My Stats")
+        markup.row("📞 Contact Owner")
+    return markup
+
+def get_file_actions_keyboard(file_name, is_running=False):
+    """Get inline keyboard for file actions"""
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    if is_running:
+        markup.add(
+            types.InlineKeyboardButton("🛑 Stop", callback_data=f"stop_{file_name}"),
+            types.InlineKeyboardButton("📋 Logs", callback_data=f"logs_{file_name}")
+        )
+        markup.add(
+            types.InlineKeyboardButton("🔄 Restart", callback_data=f"restart_{file_name}")
+        )
+    else:
+        markup.add(
+            types.InlineKeyboardButton("▶️ Run", callback_data=f"run_{file_name}"),
+            types.InlineKeyboardButton("🗑️ Delete", callback_data=f"delete_{file_name}")
+        )
+        markup.add(
+            types.InlineKeyboardButton("📥 Download", callback_data=f"download_{file_name}"),
+            types.InlineKeyboardButton("📝 Edit", callback_data=f"edit_{file_name}")
+        )
+        markup.add(types.InlineKeyboardButton("🔙 Back", callback_data="back_to_files"))
+    return markup
+
+# --- Command Handlers ---
+@bot.message_handler(commands=['start'])
+def start_command(message):
+    """Handle /start command"""
+    user_id = message.from_user.id
+    username = message.from_user.username or "Unknown"
+    active_users.add(user_id)
+    save_active_user(user_id, username)
+    log_action(user_id, "START", "Started the bot")
+    if bot_locked and user_id not in admin_ids and user_id != OWNER_ID:
+        bot.reply_to(message, "🔒 𝐁𝐨𝐭 𝐢𝐬 𝐜𝐮𝐫𝐫𝐞𝐧𝐭𝐥𝐲 𝐥𝐨𝐜𝐤𝐞𝐝.")
+        return
+    welcome_text = f"""
+╔══════════════════════════════════════╗
+║    🤖 <b>𝐄𝐗𝐔 𝐂𝐎𝐃𝐄𝐑 🦁</b>                 ║
+╠══════════════════════════════════════╣
+║
+║  👋 𝐖𝐞𝐥𝐜𝐨𝐦𝐞, <b>{message.from_user.first_name}</b>!
+║
+║  📤 𝐔𝐩𝐥𝐨𝐚𝐝 & 𝐇𝐨𝐬𝐭 𝐲𝐨𝐮𝐫 𝐛𝐨𝐭 𝐟𝐢𝐥𝐞𝐬
+║  🚀 𝐑𝐮𝐧 𝐏𝐲𝐭𝐡𝐨𝐧 & 𝐍𝐨𝐝𝐞.𝐣𝐬 𝐬𝐜𝐫𝐢𝐩𝐭𝐬
+║  📊 𝐌𝐨𝐧𝐢𝐭𝐨𝐫 𝐲𝐨𝐮𝐫 𝐫𝐮𝐧𝐧𝐢𝐧𝐠 𝐛𝐨𝐭𝐬
+║  💾 𝐌𝐚𝐧𝐚𝐠𝐞 𝐲𝐨𝐮𝐫 𝐟𝐢𝐥𝐞𝐬 𝐞𝐚𝐬𝐢𝐥𝐲
+║
+╠══════════════════════════════════════╣
+║  📌 <b>𝐘𝐨𝐮𝐫 𝐋𝐢𝐦𝐢𝐭𝐬:</b>
+║  📁 𝐅𝐢𝐥𝐞𝐬: {get_user_file_count(user_id)}/{int(get_user_file_limit(user_id)) if get_user_file_limit(user_id) != float('inf') else '∞'}
+║  💳 𝐒𝐭𝐚𝐭𝐮𝐬: {'👑 𝐎𝐰𝐧𝐞𝐫' if user_id == OWNER_ID else '⭐ 𝐀𝐝𝐦𝐢𝐧' if user_id in admin_ids else '🌟 𝐏𝐫𝐞𝐦𝐢𝐮𝐦' if user_id in user_subscriptions else '👤 𝐅𝐫𝐞𝐞'}
+║
+╚══════════════════════════════════════╝
+𝐔𝐬𝐞 𝐭𝐡𝐞 𝐛𝐮𝐭𝐭𝐨𝐧𝐬 𝐛𝐞𝐥𝐨𝐰 𝐭𝐨 𝐧𝐚𝐯𝐢𝐠𝐚𝐭𝐞! ⬇️
+"""
+    send_animated_message(message.chat.id, welcome_text, "loading", duration=2)
+    bot.send_message(message.chat.id, "𝐂𝐡𝐨𝐨𝐬𝐞 𝐚𝐧 𝐨𝐩𝐭𝐢𝐨𝐧:", reply_markup=get_main_keyboard(user_id))
+
+@bot.message_handler(commands=['help'])
+def help_command(message):
+    """Handle /help command"""
+    help_text = """
+╔══════════════════════════════════════╗
+║       📚 <b>𝐄𝐗𝐔 𝐂𝐎𝐃𝐄𝐑 HELP</b> 📚          ║
+╠══════════════════════════════════════╣
+║
+║ <b>📤 𝐅𝐢𝐥𝐞 𝐌𝐚𝐧𝐚𝐠𝐞𝐦𝐞𝐧𝐭:</b>
+║ • /upload - 𝐔𝐩𝐥𝐨𝐚𝐝 𝐚 𝐟𝐢𝐥𝐞
+║ • /files - 𝐕𝐢𝐞𝐰 𝐲𝐨𝐮𝐫 𝐟𝐢𝐥𝐞𝐬
+║ • /delete - 𝐃𝐞𝐥𝐞𝐭𝐞 𝐚 𝐟𝐢𝐥𝐞
+║
+║ <b>🤖 𝐁𝐨𝐭 𝐂𝐨𝐧𝐭𝐫𝐨𝐥:</b>
+║ • /run - 𝐑𝐮𝐧 𝐚 𝐬𝐜𝐫𝐢𝐩𝐭
+║ • /stop - 𝐒𝐭𝐨𝐩 𝐚 𝐫𝐮𝐧𝐧𝐢𝐧𝐠 𝐬𝐜𝐫𝐢𝐩𝐭
+║ • /logs - 𝐕𝐢𝐞𝐰 𝐬𝐜𝐫𝐢𝐩𝐭 𝐥𝐨𝐠𝐬
+║ • /running - 𝐒𝐞𝐞 𝐫𝐮𝐧𝐧𝐢𝐧𝐠 𝐬𝐜𝐫𝐢𝐩𝐭𝐬
+║
+║ <b>📊 𝐈𝐧𝐟𝐨𝐫𝐦𝐚𝐭𝐢𝐨𝐧:</b>
+║ • /stats - 𝐁𝐨𝐭 𝐬𝐭𝐚𝐭𝐢𝐬𝐭𝐢𝐜𝐬
+║ • /speed - 𝐂𝐡𝐞𝐜𝐤 𝐛𝐨𝐭 𝐬𝐩𝐞𝐞𝐝
+║ • /status - 𝐘𝐨𝐮𝐫 𝐚𝐜𝐜𝐨𝐮𝐧𝐭 𝐬𝐭𝐚𝐭𝐮𝐬
+║
+║ <b>🔧 𝐎𝐭𝐡𝐞𝐫:</b>
+║ • /start - 𝐑𝐞𝐬𝐭𝐚𝐫𝐭 𝐛𝐨𝐭
+║ • /help - 𝐓𝐡𝐢𝐬 𝐦𝐞𝐬𝐬𝐚𝐠𝐞
+║
+╚══════════════════════════════════════╝
+"""
+    bot.send_message(message.chat.id, help_text, parse_mode='HTML')
+
+@bot.message_handler(commands=['stats', 'statistics'])
+def stats_command(message):
+    """Handle /stats command"""
+    user_id = message.from_user.id
+    msg = send_spinner_animation(message.chat.id, "𝐆𝐚𝐭𝐡𝐞𝐫𝐢𝐧𝐠 HARSHU CODEX 𝐬𝐭𝐚𝐭𝐬...", duration=2)
+    stats_text = create_system_stats_
